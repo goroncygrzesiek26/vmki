@@ -4,8 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag release (np. v1.0.0)"
+        description: "Tag release (bez spacji, np. runtime-uefi-firmware)"
         required: true
+        type: string
+      title:
+        description: "Tytuł release (puste = taki jak tag)"
+        required: false
+        default: ""
         type: string
       url:
         description: "Pojedynczy link (puste = użyj pliku .txt z repo)"
@@ -42,6 +47,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
           INPUT_URL: ${{ inputs.url }}
           LINKS_FILE: ${{ inputs.links_file || 'links.txt' }}
           CUSTOM_NAME: ${{ inputs.filename }}
@@ -71,7 +77,7 @@ jobs:
 
           # Utwórz release, jeśli nie istnieje
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" \
+            gh release create "$TAG" --title "${TITLE:-$TAG}" \
               --notes "Pliki pobrane automatycznie. Pliki .part.* złożysz: cat plik.part.* > plik" \
               --repo "$GITHUB_REPOSITORY" || exit 1
           fi
