@@ -1,68 +1,150 @@
-name: Download to Release
+name: Links to Release
 
 on:
   workflow_dispatch:
     inputs:
-      url:
-        description: "Link do pliku do pobrania"
-        required: true
-        type: string
       tag:
         description: "Tag release (np. v1.0.0)"
         required: true
         type: string
-      name:
-        description: "Nazwa pliku (puste = z linku)"
+      url:
+        description: "Pojedynczy link (puste = użyj pliku .txt z repo)"
         required: false
+        default: ""
+        type: string
+      links_file:
+        description: "Plik .txt z linkami (1 w linii, opcjonalnie URL|nazwa.zip)"
+        required: false
+        default: "links.txt"
+        type: string
+      filename:
+        description: "Własna nazwa (tylko dla pojedynczego URL)"
+        required: false
+        default: ""
         type: string
 
 permissions:
   contents: write
 
 jobs:
-  download-and-release:
+  mirror:
     runs-on: ubuntu-latest
     steps:
-      - name: Zwolnij miejsce na dysku
+      - uses: actions/checkout@v4
+
+      - name: Zainstaluj narzędzia i zwolnij miejsce
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update && sudo apt-get install -y aria2 file
           df -h /
 
-      - name: Pobierz plik
-        env:
-          URL: ${{ inputs.url }}
-          NAME: ${{ inputs.name }}
-        run: |
-          mkdir -p dl
-          if [ -z "$NAME" ]; then
-            NAME=$(basename "${URL%%\?*}")
-            [ -z "$NAME" ] && NAME="downloaded_file"
-          fi
-          curl -fL --retry 3 -o "dl/$NAME" "$URL"
-          echo "NAME=$NAME" >> "$GITHUB_ENV"
-          ls -lh dl
-
-      - name: Podziel na części, jeśli plik > 2000 MiB
-        run: |
-          cd dl
-          LIMIT=$((2000*1024*1024))
-          SIZE=$(stat -c%s "$NAME")
-          if [ "$SIZE" -gt "$LIMIT" ]; then
-            split -b 2000M -d -a 4 "$NAME" "$NAME.part."
-            rm "$NAME"
-          fi
-          sha256sum * > /dev/null
-          ls -lh
-
-      - name: Utwórz release i wrzuć pliki
+      - name: Pobierz, podziel i wrzuć do Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          URL: ${{ inputs.url }}
+          INPUT_URL: ${{ inputs.url }}
+          LINKS_FILE: ${{ inputs.links_file || 'links.txt' }}
+          CUSTOM_NAME: ${{ inputs.filename }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dl/* --clobber --repo "$GITHUB_REPOSITORY"
+          set -uo pipefail
+
+          # Lista wpisów
+          QUEUE="$(mktemp)"
+          if [ -n "$INPUT_URL" ]; then
+            if [ -n "$CUSTOM_NAME" ]; then
+              printf '%s|%s\n' "$INPUT_URL" "$CUSTOM_NAME" > "$QUEUE"
+            else
+              printf '%s\n' "$INPUT_URL" > "$QUEUE"
+            fi
           else
-            gh release create "$TAG" dl/* --title "$TAG" \
-              --notes "Pobrano z: $URL" --repo "$GITHUB_REPOSITORY"
+            if [ ! -f "$LINKS_FILE" ]; then
+              echo "::error::Brak pliku '$LINKS_FILE' i nie podano URL!"
+              exit 1
+            fi
+            tr -d '\r' < "$LINKS_FILE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              | grep -v '^$' | grep -v '^#' > "$QUEUE" || true
           fi
+
+          TOTAL=$(wc -l < "$QUEUE")
+          [ "$TOTAL" -eq 0 ] && { echo "::error::Lista linków jest pusta!"; exit 1; }
+          echo "Linków do przetworzenia: $TOTAL"
+
+          # Utwórz release, jeśli nie istnieje
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" \
+              --notes "Pliki pobrane automatycznie. Pliki .part.* złożysz: cat plik.part.* > plik" \
+              --repo "$GITHUB_REPOSITORY" || exit 1
+          fi
+
+          {
+            echo "## Wyniki"
+            echo ""
+            echo "| # | Plik | Rozmiar | Części | Status |"
+            echo "|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          LIMIT=$((2000*1024*1024))
+          IDX=0; OK=0; FAIL=0
+
+          while IFS= read -r LINE; do
+            IDX=$((IDX+1))
+
+            if [[ "$LINE" == *"|"* ]]; then
+              URL="${LINE%%|*}"
+              NAME="${LINE#*|}"
+            else
+              URL="$LINE"
+              CLEAN="${URL%%\?*}"
+              CLEAN="${CLEAN%/download}"
+              NAME="$(basename "$CLEAN")"
+              NAME="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.argv[1]))' "$NAME")"
+            fi
+            [ -z "$NAME" ] && NAME="file_${IDX}.bin"
+
+            rm -rf dl; mkdir dl
+            OUT="dl/$NAME"
+
+            echo "========================================"
+            echo "[$IDX/$TOTAL] Pobieram: $NAME"
+
+            if ! aria2c -x 16 -s 16 -k 1M --max-tries=5 --retry-wait=3 \
+                 --user-agent="Wget/1.21.4" -d dl -o "$NAME" "$URL"; then
+              echo "aria2c nie dał rady, próbuję curl..."
+              if ! curl -fL --retry 5 -A "Wget/1.21.4" -o "$OUT" "$URL"; then
+                echo "::warning::Nie udało się pobrać: $URL"
+                echo "| $IDX | \`$NAME\` | - | - | ❌ Błąd pobierania |" >> "$GITHUB_STEP_SUMMARY"
+                FAIL=$((FAIL+1)); continue
+              fi
+            fi
+
+            SIZE=$(stat -c%s "$OUT")
+            HUMAN=$(du -h "$OUT" | cut -f1)
+
+            if [ "$SIZE" -lt 100000 ] && file -b "$OUT" | grep -qi html; then
+              echo "::warning::Pobrano HTML zamiast pliku: $URL"
+              echo "| $IDX | \`$NAME\` | $HUMAN | - | ❌ HTML zamiast pliku |" >> "$GITHUB_STEP_SUMMARY"
+              FAIL=$((FAIL+1)); continue
+            fi
+
+            PARTS=1
+            if [ "$SIZE" -gt "$LIMIT" ]; then
+              split -b 2000M -d -a 4 "$OUT" "$OUT.part."
+              rm -f "$OUT"
+              PARTS=$(ls dl | wc -l)
+            fi
+
+            if gh release upload "$TAG" dl/* --clobber --repo "$GITHUB_REPOSITORY"; then
+              echo "| $IDX | \`$NAME\` | $HUMAN | $PARTS | ✅ OK |" >> "$GITHUB_STEP_SUMMARY"
+              OK=$((OK+1))
+            else
+              echo "::warning::Upload nie powiódł się: $NAME"
+              echo "| $IDX | \`$NAME\` | $HUMAN | $PARTS | ❌ Błąd uploadu |" >> "$GITHUB_STEP_SUMMARY"
+              FAIL=$((FAIL+1))
+            fi
+
+            rm -rf dl
+          done < "$QUEUE"
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Podsumowanie:** ✅ $OK / ❌ $FAIL (łącznie: $TOTAL)" >> "$GITHUB_STEP_SUMMARY"
+          [ "$OK" -gt 0 ] || exit 1
