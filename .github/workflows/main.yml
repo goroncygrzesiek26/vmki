@@ -1,0 +1,68 @@
+name: Download to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Link do pliku do pobrania"
+        required: true
+        type: string
+      tag:
+        description: "Tag release (np. v1.0.0)"
+        required: true
+        type: string
+      name:
+        description: "Nazwa pliku (puste = z linku)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  download-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Zwolnij miejsce na dysku
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Pobierz plik
+        env:
+          URL: ${{ inputs.url }}
+          NAME: ${{ inputs.name }}
+        run: |
+          mkdir -p dl
+          if [ -z "$NAME" ]; then
+            NAME=$(basename "${URL%%\?*}")
+            [ -z "$NAME" ] && NAME="downloaded_file"
+          fi
+          curl -fL --retry 3 -o "dl/$NAME" "$URL"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          ls -lh dl
+
+      - name: Podziel na części, jeśli plik > 2000 MiB
+        run: |
+          cd dl
+          LIMIT=$((2000*1024*1024))
+          SIZE=$(stat -c%s "$NAME")
+          if [ "$SIZE" -gt "$LIMIT" ]; then
+            split -b 2000M -d -a 4 "$NAME" "$NAME.part."
+            rm "$NAME"
+          fi
+          sha256sum * > /dev/null
+          ls -lh
+
+      - name: Utwórz release i wrzuć pliki
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          URL: ${{ inputs.url }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dl/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dl/* --title "$TAG" \
+              --notes "Pobrano z: $URL" --repo "$GITHUB_REPOSITORY"
+          fi
