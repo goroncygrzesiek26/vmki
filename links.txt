@@ -1,0 +1,6 @@
+# UEFI
+https://retrage.github.io/edk2-nightly/bin/RELEASEAARCH64_QEMU_EFI.fd|RELEASEAARCH64_QEMU_EFI.fd
+# QEMU (.deb, Termux)
+https://packages.termux.dev/apt/termux-main/pool/main/q/qemu-utils/qemu-utils_1%3a11.1.4_aarch64.deb|qemu-utils_11.1.4_aarch64.deb
+https://packages.termux.dev/apt/termux-main/pool/main/q/qemu-system-aarch64-headless/qemu-system-aarch64-headless_1%3a11.1.4_aarch64.deb|qemu-system-aarch64-headless_11.1.4_aarch64.deb
+https://packages.termux.dev/apt/termux-main/pool/main/q/qemu-system-x86-64-headless/qemu-system-x86-64-headless_1%3a11.1.4_aarch64.deb|qemu-system-x86-64-headless_11.1.4_aarch64.deb
